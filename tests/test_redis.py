@@ -9,6 +9,7 @@ import redis
 from redis.exceptions import ConnectionError as RedisConnectionError
 
 from dynaconf import LazySettings
+from dynaconf.loaders import redis_loader
 from dynaconf.loaders.redis_loader import delete
 from dynaconf.loaders.redis_loader import load
 from dynaconf.loaders.redis_loader import write
@@ -46,6 +47,69 @@ else:
             check=lambda: is_responsive(docker_ip, port),
         )
         return url
+
+
+class FakeRedis:
+    """In-memory stand-in for the commands the redis loader uses."""
+
+    def __init__(self):
+        self.hashes = {}
+
+    def hset(self, name, mapping=None):
+        self.hashes.setdefault(name, {}).update(mapping or {})
+
+    def hget(self, name, key):
+        return self.hashes.get(name, {}).get(key)
+
+    def hgetall(self, name):
+        return dict(self.hashes.get(name, {}))
+
+    def hdel(self, name, key):
+        self.hashes.get(name, {}).pop(key, None)
+
+    def hkeys(self, name):
+        return list(self.hashes.get(name, {}))
+
+    def delete(self, name):
+        self.hashes.pop(name, None)
+
+
+@pytest.fixture
+def fake_redis(monkeypatch):
+    fake = FakeRedis()
+    monkeypatch.setattr(redis_loader, "_get_redis_client", lambda obj: fake)
+    return fake
+
+
+def _redis_settings():
+    return LazySettings(
+        envvar_prefix="",
+        redis_enabled_for_dynaconf=True,
+        environments=True,
+    )
+
+
+def test_write_then_load_with_empty_prefix(fake_redis, clean_env):
+    settings = _redis_settings()
+    write(settings, {"SECRET": "redis_works"})
+    load(settings)
+    assert settings.get("SECRET") == "redis_works"
+
+
+def test_load_reads_the_hash_with_leading_underscore(fake_redis, clean_env):
+    settings = _redis_settings()
+    env = settings.current_env.upper()
+    fake_redis.hset(f"_{env}", mapping={"SECRET": "written_by_older_version"})
+    load(settings)
+    assert settings.get("SECRET") == "written_by_older_version"
+
+
+def test_load_reads_the_hash_without_prefix(fake_redis, clean_env):
+    settings = _redis_settings()
+    env = settings.current_env.upper()
+    fake_redis.hset(env, mapping={"SECRET": "written_without_prefix"})
+    load(settings)
+    assert settings.get("SECRET") == "written_without_prefix"
 
 
 @pytest.mark.integration

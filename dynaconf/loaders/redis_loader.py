@@ -14,6 +14,28 @@ except ImportError:
 IDENTIFIER = "redis"
 
 
+def _get_holder(prefix, env_name):
+    """Build the Redis hash name for an env.
+
+    The hashes are named ``<prefix>_<env>`` (see docs/secrets.md) and
+    ``write``/``delete`` have always used that name, so an empty prefix
+    keeps the leading underscore.
+    """
+    return f"{(prefix or '').upper()}_{env_name.upper()}"
+
+
+def _get_holders(prefix, env_name):
+    """Return the hash names to read for an env, lowest priority first.
+
+    Since 3.2.7 ``load`` also read the hash without the leading underscore
+    when the prefix is empty, so that name is kept as an alias.
+    """
+    holder = _get_holder(prefix, env_name)
+    if prefix:
+        return [holder]
+    return [env_name.upper(), holder]
+
+
 def _get_redis_client(obj):
     """Create a Redis client from settings.
 
@@ -54,41 +76,41 @@ def load(obj, env=None, silent=True, key=None, validate=False):
         env_list.insert(0, prefix)
 
     for env_name in env_list:
-        if prefix:
-            holder = f"{prefix.upper()}_{env_name.upper()}"
-        else:
-            holder = env_name.upper()
-
-        try:
-            source_metadata = SourceMetadata(IDENTIFIER, "unique", env_name)
-            if key:
-                value = redis.hget(holder.upper(), key)
-                if value:
-                    parsed_value = parse_conf_data(
-                        value, tomlfy=True, box_settings=obj
-                    )
-                    if parsed_value:
-                        obj.set(
-                            key,
-                            parsed_value,
-                            validate=validate,
-                            loader_identifier=source_metadata,
+        for holder in _get_holders(prefix, env_name):
+            try:
+                source_metadata = SourceMetadata(
+                    IDENTIFIER, "unique", env_name
+                )
+                if key:
+                    value = redis.hget(holder.upper(), key)
+                    if value:
+                        parsed_value = parse_conf_data(
+                            value, tomlfy=True, box_settings=obj
                         )
-            else:
-                data = {
-                    key: parse_conf_data(value, tomlfy=True, box_settings=obj)
-                    for key, value in redis.hgetall(holder.upper()).items()
-                }
-                if data:
-                    obj.update(
-                        data,
-                        loader_identifier=source_metadata,
-                        validate=validate,
-                    )
-        except Exception:
-            if silent:
-                return False
-            raise
+                        if parsed_value:
+                            obj.set(
+                                key,
+                                parsed_value,
+                                validate=validate,
+                                loader_identifier=source_metadata,
+                            )
+                else:
+                    data = {
+                        key: parse_conf_data(
+                            value, tomlfy=True, box_settings=obj
+                        )
+                        for key, value in redis.hgetall(holder.upper()).items()
+                    }
+                    if data:
+                        obj.update(
+                            data,
+                            loader_identifier=source_metadata,
+                            validate=validate,
+                        )
+            except Exception:
+                if silent:
+                    return False
+                raise
 
 
 def write(obj, data=None, **kwargs):
@@ -106,9 +128,9 @@ def write(obj, data=None, **kwargs):
             "and configure the REDIS_*_FOR_DYNACONF variables"
         )
     client = _get_redis_client(obj)
-    holder = obj.get("ENVVAR_PREFIX_FOR_DYNACONF").upper()
-    # add env to holder
-    holder = f"{holder}_{obj.current_env.upper()}"
+    holder = _get_holder(
+        obj.get("ENVVAR_PREFIX_FOR_DYNACONF"), obj.current_env
+    )
 
     data = data or {}
     data.update(kwargs)
@@ -129,9 +151,9 @@ def delete(obj, key=None):
     :return: None
     """
     client = _get_redis_client(obj)
-    holder = obj.get("ENVVAR_PREFIX_FOR_DYNACONF").upper()
-    # add env to holder
-    holder = f"{holder}_{obj.current_env.upper()}"
+    holder = _get_holder(
+        obj.get("ENVVAR_PREFIX_FOR_DYNACONF"), obj.current_env
+    )
 
     if key:
         client.hdel(holder.upper(), upperfy(key))
